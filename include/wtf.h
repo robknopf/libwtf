@@ -1,3 +1,4 @@
+/* Altered for libwgf, each change marked [libwgf] (deps/libwtf/VERSION lists them). */
 #ifndef WTF_H
 #define WTF_H
 
@@ -11,7 +12,9 @@ extern "C" {
 
 // #region Export macros
 
-#ifdef _WIN32
+#if defined(WTF_STATIC) /* [libwgf] built into its archive */
+    #define WTF_API
+#elif defined(_WIN32)
     #ifdef WTF_EXPORTS
         #define WTF_API __declspec(dllexport)
     #else
