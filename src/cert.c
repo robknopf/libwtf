@@ -1,321 +1,158 @@
+/* [libwgf] this file replaces libwtf's cert.c, which read certificates with OpenSSL, CryptoAPI, or
+ * Security.framework. libwgf links none of them (MsQuic is loaded at run time and carries its own
+ * TLS), so a certificate file is read here: DER as it is, or PEM's first CERTIFICATE block
+ * decoded from base64; and SHA-256 is computed here (FIPS 180-4). */
+
 #include "cert.h"
 
-#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
-    #include <windows.h>
-    #include <bcrypt.h>
-    #include <wincrypt.h>
-#elif defined(__APPLE__)
-    #include <CommonCrypto/CommonDigest.h>
-    #include <CoreFoundation/CoreFoundation.h>
-    #include <Security/Security.h>
-#else
-    #include <openssl/err.h>
-    #include <openssl/pem.h>
-    #include <openssl/sha.h>
-    #include <openssl/x509.h>
-#endif
+/* ---- SHA-256 ------------------------------------------------------------------------ */
 
-#if defined(_WIN32) || defined(__APPLE__)
-static wtf_result_t wtf_cert_copy_der(const uint8_t* source, size_t length, uint8_t** der,
-                                      size_t* der_len)
+static const uint32_t K[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+
+#define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+
+static void block(uint32_t h[8], const uint8_t *p)
 {
-    if (!source || length == 0 || !der || !der_len) {
-        return WTF_ERROR_INVALID_PARAMETER;
+    uint32_t w[64], a, b, c, d, e, f, g, k;
+    int i;
+    for (i = 0; i < 16; i++) {
+        w[i] = (uint32_t)p[i * 4] << 24 | (uint32_t)p[i * 4 + 1] << 16 | (uint32_t)p[i * 4 + 2] << 8 | p[i * 4 + 3];
     }
-
-    uint8_t* copy = malloc(length);
-    if (!copy) {
-        return WTF_ERROR_OUT_OF_MEMORY;
+    for (i = 16; i < 64; i++) {
+        const uint32_t s0 = ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        const uint32_t s1 = ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
-
-    memcpy(copy, source, length);
-    *der = copy;
-    *der_len = length;
-    return WTF_SUCCESS;
+    a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
+    for (i = 0; i < 64; i++) {
+        const uint32_t t1 = k + (ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i];
+        const uint32_t t2 = (ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+        k = g, g = f, f = e, e = d + t1, d = c, c = b, b = a, a = t1 + t2;
+    }
+    h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e, h[5] += f, h[6] += g, h[7] += k;
 }
-#endif
 
-#if defined(_WIN32)
-wtf_result_t wtf_cert_load_der_from_file(const char* path, uint8_t** der, size_t* der_len)
+bool wtf_cert_sha256(const uint8_t *data, size_t length, uint8_t digest[WTF_CERT_SHA256_SIZE])
 {
-    if (!path || !der || !der_len) {
-        return WTF_ERROR_INVALID_PARAMETER;
+    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    uint8_t tail[128];
+    size_t whole = length & ~(size_t)63, rest = length - whole, padded, i;
+    const uint64_t bits = (uint64_t)length * 8u;
+    if ((data == NULL && length > 0) || digest == NULL) return false;
+    for (i = 0; i < whole; i += 64) block(h, data + i);
+    memset(tail, 0, sizeof(tail));
+    if (rest > 0) memcpy(tail, data + whole, rest);
+    tail[rest] = 0x80;
+    padded = rest + 9 <= 64 ? 64 : 128;
+    for (i = 0; i < 8; i++) tail[padded - 1 - i] = (uint8_t)(bits >> (8 * i));
+    for (i = 0; i < padded; i += 64) block(h, tail + i);
+    for (i = 0; i < 8; i++) {
+        digest[i * 4] = (uint8_t)(h[i] >> 24);
+        digest[i * 4 + 1] = (uint8_t)(h[i] >> 16);
+        digest[i * 4 + 2] = (uint8_t)(h[i] >> 8);
+        digest[i * 4 + 3] = (uint8_t)h[i];
     }
+    return true;
+}
 
+/* ---- a certificate file ------------------------------------------------------------- */
+
+static int base64_value(int c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+/* PEM's first CERTIFICATE block, decoded into `out` (at least as large as the text); its size,
+ * or 0 for none. */
+static size_t pem_certificate(const char *text, uint8_t *out)
+{
+    static const char begin[] = "-----BEGIN CERTIFICATE-----", end[] = "-----END CERTIFICATE-----";
+    const char *at = strstr(text, begin), *stop;
+    size_t size = 0;
+    uint32_t bits = 0;
+    int count = 0;
+    if (at == NULL) return 0;
+    at += sizeof(begin) - 1;
+    stop = strstr(at, end);
+    if (stop == NULL) return 0;
+    for (; at < stop; at++) {
+        const int v = base64_value((unsigned char)*at);
+        if (v < 0) continue; /* line breaks, padding */
+        bits = bits << 6 | (uint32_t)v;
+        if (++count == 4) {
+            out[size++] = (uint8_t)(bits >> 16);
+            out[size++] = (uint8_t)(bits >> 8);
+            out[size++] = (uint8_t)bits;
+            bits = 0, count = 0;
+        }
+    }
+    if (count == 3) {
+        out[size++] = (uint8_t)(bits >> 10);
+        out[size++] = (uint8_t)(bits >> 2);
+    } else if (count == 2) {
+        out[size++] = (uint8_t)(bits >> 4);
+    }
+    return size;
+}
+
+wtf_result_t wtf_cert_load_der_from_file(const char *path, uint8_t **der, size_t *der_len)
+{
+    FILE *file;
+    long length;
+    uint8_t *bytes;
+    size_t got;
+    if (path == NULL || der == NULL || der_len == NULL) return WTF_ERROR_INVALID_PARAMETER;
     *der = NULL;
     *der_len = 0;
-
-    DWORD encoding = 0;
-    DWORD content_type = 0;
-    DWORD format_type = 0;
-    HCERTSTORE cert_store = NULL;
-    HCRYPTMSG crypt_msg = NULL;
-    const void* cert_context_raw = NULL;
-
-    if (!CryptQueryObject(CERT_QUERY_OBJECT_FILE, path, CERT_QUERY_CONTENT_FLAG_CERT,
-                           CERT_QUERY_FORMAT_FLAG_ALL, 0, &encoding, &content_type,
-                           &format_type, &cert_store, &crypt_msg, &cert_context_raw)) {
-        return WTF_ERROR_INVALID_PARAMETER;
-    }
-
-    PCCERT_CONTEXT cert_context = (PCCERT_CONTEXT)cert_context_raw;
-    wtf_result_t result = WTF_ERROR_INVALID_PARAMETER;
-    if (cert_context && cert_context->pbCertEncoded && cert_context->cbCertEncoded > 0) {
-        result = wtf_cert_copy_der(cert_context->pbCertEncoded, cert_context->cbCertEncoded, der,
-                                   der_len);
-    }
-
-    if (cert_context) {
-        CertFreeCertificateContext(cert_context);
-    }
-    if (crypt_msg) {
-        CryptMsgClose(crypt_msg);
-    }
-    if (cert_store) {
-        CertCloseStore(cert_store, 0);
-    }
-    return result;
-}
-
-bool wtf_cert_sha256(const uint8_t* data, size_t length, uint8_t digest[WTF_CERT_SHA256_SIZE])
-{
-    if (!data || length == 0 || !digest) {
-        return false;
-    }
-
-    BCRYPT_ALG_HANDLE algorithm = NULL;
-    BCRYPT_HASH_HANDLE hash = NULL;
-    bool success = false;
-
-    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0))) {
-        goto cleanup;
-    }
-    if (!BCRYPT_SUCCESS(BCryptCreateHash(algorithm, &hash, NULL, 0, NULL, 0, 0))) {
-        goto cleanup;
-    }
-
-    size_t offset = 0;
-    while (offset < length) {
-        size_t remaining = length - offset;
-        ULONG chunk = remaining > ULONG_MAX ? ULONG_MAX : (ULONG)remaining;
-        if (!BCRYPT_SUCCESS(BCryptHashData(hash, (PUCHAR)data + offset, chunk, 0))) {
-            goto cleanup;
-        }
-        offset += chunk;
-    }
-
-    success = BCRYPT_SUCCESS(BCryptFinishHash(hash, digest, WTF_CERT_SHA256_SIZE, 0));
-
-cleanup:
-    if (hash) {
-        BCryptDestroyHash(hash);
-    }
-    if (algorithm) {
-        BCryptCloseAlgorithmProvider(algorithm, 0);
-    }
-    return success;
-}
-#elif defined(__APPLE__)
-static wtf_result_t wtf_cert_read_file(const char* path, uint8_t** data, size_t* length)
-{
-    if (!path || !data || !length) {
-        return WTF_ERROR_INVALID_PARAMETER;
-    }
-
-    *data = NULL;
-    *length = 0;
-
-    FILE* file = fopen(path, "rb");
-    if (!file) {
-        return WTF_ERROR_INVALID_PARAMETER;
-    }
-
-    if (fseek(file, 0, SEEK_END) != 0) {
+    file = fopen(path, "rb");
+    if (file == NULL) return WTF_ERROR_NOT_FOUND;
+    if (fseek(file, 0, SEEK_END) != 0 || (length = ftell(file)) <= 0 || fseek(file, 0, SEEK_SET) != 0) {
         fclose(file);
         return WTF_ERROR_INVALID_PARAMETER;
     }
-    long file_size = ftell(file);
-    if (file_size <= 0) {
-        fclose(file);
-        return WTF_ERROR_INVALID_PARAMETER;
-    }
-    if (fseek(file, 0, SEEK_SET) != 0) {
-        fclose(file);
-        return WTF_ERROR_INVALID_PARAMETER;
-    }
-
-    uint8_t* buffer = malloc((size_t)file_size);
-    if (!buffer) {
+    bytes = (uint8_t *)malloc((size_t)length + 1);
+    if (bytes == NULL) {
         fclose(file);
         return WTF_ERROR_OUT_OF_MEMORY;
     }
-
-    size_t bytes_read = fread(buffer, 1, (size_t)file_size, file);
+    got = fread(bytes, 1, (size_t)length, file);
     fclose(file);
-    if (bytes_read != (size_t)file_size) {
-        free(buffer);
+    if (got != (size_t)length) {
+        free(bytes);
         return WTF_ERROR_INVALID_PARAMETER;
     }
-
-    *data = buffer;
-    *length = bytes_read;
+    bytes[length] = 0;
+    if (bytes[0] != 0x30) { /* not DER's SEQUENCE: PEM */
+        uint8_t *decoded = (uint8_t *)malloc((size_t)length);
+        const size_t size = decoded != NULL ? pem_certificate((const char *)bytes, decoded) : 0;
+        free(bytes);
+        if (size == 0) {
+            free(decoded);
+            return decoded == NULL ? WTF_ERROR_OUT_OF_MEMORY : WTF_ERROR_INVALID_PARAMETER;
+        }
+        *der = decoded;
+        *der_len = size;
+        return WTF_SUCCESS;
+    }
+    *der = bytes;
+    *der_len = (size_t)length;
     return WTF_SUCCESS;
 }
-
-wtf_result_t wtf_cert_load_der_from_file(const char* path, uint8_t** der, size_t* der_len)
-{
-    if (!path || !der || !der_len) {
-        return WTF_ERROR_INVALID_PARAMETER;
-    }
-
-    *der = NULL;
-    *der_len = 0;
-
-    uint8_t* file_data = NULL;
-    size_t file_len = 0;
-    wtf_result_t result = wtf_cert_read_file(path, &file_data, &file_len);
-    if (result != WTF_SUCCESS) {
-        return result;
-    }
-
-    CFDataRef data_ref = CFDataCreate(kCFAllocatorDefault, file_data, (CFIndex)file_len);
-    free(file_data);
-    if (!data_ref) {
-        return WTF_ERROR_OUT_OF_MEMORY;
-    }
-
-    SecExternalFormat format = kSecFormatUnknown;
-    SecExternalItemType item_type = kSecItemTypeUnknown;
-    CFArrayRef imported_items = NULL;
-    OSStatus status = SecItemImport(data_ref, NULL, &format, &item_type, 0, NULL, NULL,
-                                    &imported_items);
-    CFRelease(data_ref);
-    if (status != errSecSuccess || !imported_items) {
-        if (imported_items) {
-            CFRelease(imported_items);
-        }
-        return WTF_ERROR_INVALID_PARAMETER;
-    }
-
-    result = WTF_ERROR_INVALID_PARAMETER;
-    CFIndex count = CFArrayGetCount(imported_items);
-    for (CFIndex i = 0; i < count; i++) {
-        CFTypeRef item = CFArrayGetValueAtIndex(imported_items, i);
-        if (!item || CFGetTypeID(item) != SecCertificateGetTypeID()) {
-            continue;
-        }
-
-        CFDataRef cert_data = SecCertificateCopyData((SecCertificateRef)item);
-        if (!cert_data) {
-            result = WTF_ERROR_OUT_OF_MEMORY;
-            break;
-        }
-        result = wtf_cert_copy_der(CFDataGetBytePtr(cert_data), (size_t)CFDataGetLength(cert_data),
-                                   der, der_len);
-        CFRelease(cert_data);
-        break;
-    }
-
-    CFRelease(imported_items);
-    return result;
-}
-
-bool wtf_cert_sha256(const uint8_t* data, size_t length, uint8_t digest[WTF_CERT_SHA256_SIZE])
-{
-    if (!data || length == 0 || !digest) {
-        return false;
-    }
-
-    CC_SHA256_CTX context;
-    if (!CC_SHA256_Init(&context)) {
-        return false;
-    }
-
-    size_t offset = 0;
-    while (offset < length) {
-        size_t remaining = length - offset;
-        CC_LONG chunk = remaining > UINT32_MAX ? UINT32_MAX : (CC_LONG)remaining;
-        if (!CC_SHA256_Update(&context, data + offset, chunk)) {
-            return false;
-        }
-        offset += chunk;
-    }
-
-    return CC_SHA256_Final(digest, &context) != 0;
-}
-#else
-static X509* wtf_cert_openssl_read_x509(const char* path)
-{
-    BIO* bio = BIO_new_file(path, "rb");
-    if (!bio) {
-        return NULL;
-    }
-
-    X509* cert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
-    BIO_free(bio);
-    if (cert) {
-        return cert;
-    }
-
-    ERR_clear_error();
-    bio = BIO_new_file(path, "rb");
-    if (!bio) {
-        return NULL;
-    }
-    cert = d2i_X509_bio(bio, NULL);
-    BIO_free(bio);
-    return cert;
-}
-
-wtf_result_t wtf_cert_load_der_from_file(const char* path, uint8_t** der, size_t* der_len)
-{
-    if (!path || !der || !der_len) {
-        return WTF_ERROR_INVALID_PARAMETER;
-    }
-
-    *der = NULL;
-    *der_len = 0;
-
-    X509* cert = wtf_cert_openssl_read_x509(path);
-    if (!cert) {
-        return WTF_ERROR_INVALID_PARAMETER;
-    }
-
-    int encoded_len = i2d_X509(cert, NULL);
-    if (encoded_len <= 0) {
-        X509_free(cert);
-        return WTF_ERROR_INVALID_PARAMETER;
-    }
-
-    uint8_t* encoded = malloc((size_t)encoded_len);
-    if (!encoded) {
-        X509_free(cert);
-        return WTF_ERROR_OUT_OF_MEMORY;
-    }
-
-    unsigned char* cursor = encoded;
-    int written = i2d_X509(cert, &cursor);
-    X509_free(cert);
-    if (written != encoded_len) {
-        free(encoded);
-        return WTF_ERROR_INVALID_PARAMETER;
-    }
-
-    *der = encoded;
-    *der_len = (size_t)encoded_len;
-    return WTF_SUCCESS;
-}
-
-bool wtf_cert_sha256(const uint8_t* data, size_t length, uint8_t digest[WTF_CERT_SHA256_SIZE])
-{
-    if (!data || length == 0 || !digest) {
-        return false;
-    }
-    return SHA256(data, length, digest) != NULL;
-}
-#endif
