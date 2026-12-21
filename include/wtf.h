@@ -510,6 +510,9 @@ typedef struct {
     //! certificate APIs, native PKI validation is bypassed, and the received leaf certificate
     //! must match the canonical DER certificate from the file.
     const char* pinned_server_certificate_file;
+    //! [libwgf] an optional SHA-256 of the leaf certificate's DER to pin exactly, as a browser's
+    //! serverCertificateHashes pins; 32 bytes, copied at create time.
+    const uint8_t* pinned_server_certificate_sha256;
 
     uint32_t max_sessions_per_connection; //! Pool capacity when allow_pooling is true
     uint32_t max_streams_per_session;   //! Maximum streams for the opened session

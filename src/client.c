@@ -1,3 +1,4 @@
+/* Altered for libwgf, each change marked [libwgf] (deps/libwtf/VERSION lists them). */
 #include "types.h"
 
 #include "cert.h"
@@ -284,6 +285,13 @@ static wtf_result_t wtf_copy_client_config(wtf_client* client, const wtf_client_
     result = wtf_copy_client_headers(client, config);
     if (result != WTF_SUCCESS) {
         return result;
+    }
+
+    client->config.pinned_server_certificate_sha256 = NULL; /* [libwgf] copied below, not kept */
+    if (config->pinned_server_certificate_sha256) {
+        memcpy(client->pinned_server_certificate_sha256, config->pinned_server_certificate_sha256,
+               WTF_CERT_SHA256_SIZE);
+        client->pinned_server_certificate_present = true;
     }
 
     if (client->config.pinned_server_certificate_file) {
